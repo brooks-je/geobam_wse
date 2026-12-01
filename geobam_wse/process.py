@@ -68,7 +68,7 @@ def build_model_data(data, width_gates_hasdat=False):
     Wobs = np.asarray(data["swot_data"]["width"], dtype=float)
     Hu = np.asarray(data["swot_data"]["wse_u"], dtype=float)
     Wu = np.asarray(data["swot_data"]["width_u"], dtype=float)
-    use_obs_u = bool(_env_num("GEOBAM_WSE_USE_OBS_U", 0))
+    use_obs_u = bool(_env_num("GEOBAM_WSE_USE_OBS_U", 1))
 
     nx, nt = Hobs.shape
 
@@ -146,7 +146,7 @@ def build_model_data(data, width_gates_hasdat=False):
         print("Manning term: off", flush=True)
 
     q = data["sos_data"]["Q_priors"]
-    logQ_scale = _env_num("GEOBAM_WSE_LOGQ_SD_SCALE", 1.0)
+    logQ_scale = _env_num("GEOBAM_WSE_LOGQ_SD_SCALE", 0.25)
     logQ_pad = _env_num("GEOBAM_WSE_LOGQ_BOUND_PAD", 0.0)
     logQ_sd = float(q["logQ_sd"]) * logQ_scale
     print(f"Q prior: SoS logQ_sd {float(q['logQ_sd']):.3f} x {logQ_scale:g} "
