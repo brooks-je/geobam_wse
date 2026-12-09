@@ -198,6 +198,15 @@ def geobam_wse_model(data):
             upper_logDc = data["upperbound_logDc"]
         logDc = _truncated("logDc", data["logDc_hat"], data["logDc_sd"],
                            data["lowerbound_logDc"], upper_logDc, nx)
+
+                if data.get("use_bf", False):
+            logDb_center = jnp.where(data["bf_on"],
+                                     jnp.log(data["Hbf"] - z0),
+                                     data["logDb_hat"])
+            numpyro.deterministic("logDb_bf_center", logDb_center)
+        else:
+            logDb_center = data["logDb_hat"]
+            
         if data["db_gt_dc"]:
             u_Db = numpyro.sample(
                 "u_Db", dist.Uniform(0.0, 1.0).expand([nx]).to_event(1))
