@@ -36,6 +36,14 @@ lowerbound_b, upperbound_b = -9.494032549, 2.151917395
 # Bed-elevation prior scale, in meters.
 Z0_SD = 1.0
 
+LOGDB_BF_SD = 0.25
+WY_START_MONTH = 10          # US water year: Oct 1 - Sep 30, named by end year
+BF_MIN_OBS_PER_WY = 8        # drop sparse/partial water years (21-day revisit)
+BF_MIN_WY = 1                # need at least this many qualifying water years
+
+# SWOT time is seconds since 2000-01-01T00:00:00 UTC.
+SWOT_EPOCH = np.datetime64("2000-01-01T00:00:00", "s")
+
 SIGMA_MAN = 0.117
 
 SIGMA_MANNING = 0.26
@@ -52,6 +60,54 @@ def _env_num(name, default):
     except (TypeError, ValueError):
         return default
 
+def _to_datetime64(t):
+    """SWOT time (s since 2000-01-01) or datetime64 -> datetime64[s], NaT if missing."""
+    t = np.asarray(t)
+    if np.issubdtype(t.dtype, np.datetime64):
+        return t.astype("datetime64[s]")
+    t = t.astype(float)
+    out = np.full(t.shape, np.datetime64("NaT"), dtype="datetime64[s]")
+    ok = np.isfinite(t)
+    out[ok] = SWOT_EPOCH + np.round(t[ok]).astype("int64").astype("timedelta64[s]")
+    return out
+
+
+def _water_year(dt, start_month=WY_START_MONTH):
+    """Water year labelled by the calendar year it ends in. -1 where NaT."""
+    nat = np.isnat(dt)
+    safe = np.where(nat, np.datetime64("2000-01-01", "s"), dt)
+    year = safe.astype("datetime64[Y]").astype(int) + 1970
+    month = safe.astype("datetime64[M]").astype(int) % 12 + 1
+    if start_month > 1:
+        year = year + (month >= start_month)
+    return np.where(nat, -1, year)
+
+
+def bankfull_wse(Hobs, time, Hmin, start_month=WY_START_MONTH,
+                 min_obs=BF_MIN_OBS_PER_WY, min_wy=BF_MIN_WY):
+    """Per-node median of water-year annual-maximum WSE.
+
+    Uses every finite WSE (not only the slope-valid cells), since the slope
+    screen would otherwise throw away high-water passes. time may be (nt,) or
+    (nx, nt). Returns (Hbf, n_wy); Hbf is NaN where fewer than min_wy water
+    years have at least min_obs observations. Hbf is clipped at Hmin so that
+    Hbf - z0 >= depth_min > 0 holds by construction.
+    """
+    nx, nt = Hobs.shape
+    wy = np.broadcast_to(_water_year(_to_datetime64(time), start_month), (nx, nt))
+    Hbf = np.full(nx, np.nan)
+    n_wy = np.zeros(nx, dtype=int)
+    for i in range(nx):
+        ok = np.isfinite(Hobs[i]) & (wy[i] > 0)
+        maxima = []
+        for y in np.unique(wy[i, ok]):
+            sel = ok & (wy[i] == y)
+            if sel.sum() >= min_obs:
+                maxima.append(Hobs[i, sel].max())
+        n_wy[i] = len(maxima)
+        if n_wy[i] >= min_wy:
+            Hbf[i] = max(np.median(maxima), Hmin[i])
+    return Hbf, n_wy
 
 def build_model_data(data, width_gates_hasdat=False):
     """Turn the screened observations into the flat dict the engine consumes.
@@ -104,6 +160,36 @@ def build_model_data(data, width_gates_hasdat=False):
         Hmin[~np.isfinite(Hmin)] = fallback
 
     logDc_hat = np.full(nx, LOGDC_HAT)
+
+    logDb_hat = np.full(nx, LOGDB_HAT)
+    logDb_sd = np.full(nx, LOGDB_SD)
+    use_bf = bool(_env_num("GEOBAM_WSE_BANKFULL", 1))
+    bf_on = np.zeros(nx, dtype=bool)
+    Hbf = Hmin + np.exp(LOGDB_HAT)      # safe placeholder for nodes left off
+    time = data["swot_data"].get("time")
+    if use_bf and time is None:
+        print("bankfull prior: no swot_data['time']; off", flush=True)
+        use_bf = False
+    if use_bf:
+        Hbf_raw, n_wy = bankfull_wse(
+            Hobs, time, Hmin,
+            start_month=int(_env_num("GEOBAM_WSE_WY_START_MONTH", WY_START_MONTH)),
+            min_obs=int(_env_num("GEOBAM_WSE_BF_MIN_OBS", BF_MIN_OBS_PER_WY)),
+            min_wy=int(_env_num("GEOBAM_WSE_BF_MIN_WY", BF_MIN_WY)))
+        bf_on = np.isfinite(Hbf_raw)
+        Hbf = np.where(bf_on, Hbf_raw, Hbf)
+        logDb_sd = np.where(bf_on,
+                            _env_num("GEOBAM_WSE_LOGDB_BF_SD", LOGDB_BF_SD),
+                            logDb_sd)
+        if bf_on.any():
+            print(f"bankfull prior: {bf_on.sum()}/{nx} nodes, water years per "
+                  f"node {n_wy[bf_on].min()}-{n_wy[bf_on].max()}, median "
+                  f"Hbf - Hmin {np.median((Hbf - Hmin)[bf_on]):.2f} m, "
+                  f"logDb sd {logDb_sd[bf_on][0]:.2f}", flush=True)
+        else:
+            print("bankfull prior: no node has a qualifying water year; off",
+                  flush=True)
+            use_bf = False
 
     # z0 prior: the lowest observed water surface
     # z0_hat = Hmin - np.exp(logDc_hat) -- incorrect, fixed
@@ -179,8 +265,10 @@ def build_model_data(data, width_gates_hasdat=False):
         "logWb_hat": np.full(nx, LOGWB_HAT), "logWb_sd": np.full(nx, LOGWB_SD),
         "lowerbound_logWb": LOGWB_LOWER, "upperbound_logWb": LOGWB_UPPER,
 
-        "logDb_hat": np.full(nx, LOGDB_HAT), "logDb_sd": np.full(nx, LOGDB_SD),
+        "logDb_hat": logDb_hat, "logDb_sd": logDb_sd,
         "lowerbound_logDb": LOGDB_LOWER, "upperbound_logDb": LOGDB_UPPER,
+
+        "use_bf": use_bf, "bf_on": bf_on, "Hbf": Hbf,
 
         "logn_hat": np.full(nx, LOGN_HAT), "logn_sd": np.full(nx, LOGN_SD),
         "lowerbound_logn": LOGN_LOWER, "upperbound_logn": LOGN_UPPER,
